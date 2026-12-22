@@ -1,112 +1,98 @@
-# HTTP and HTTPS under the microscope
+# Network Traffic Analysis · HTTP vs. HTTPS in Wireshark
 
-NV ProjectLab · Cybersecurity · Network Traffic Analysis (Task 02)
+**NV ProjectLab** · Cybersecurity · Task 02
 
-**A single HTTP packet revealed the entire login form.** In a second connection,
-the same request went through TLS 1.3. The hostname remained visible, but the
-form fields could no longer be read from the captured bytes.
+What can someone reading a packet capture learn about a login? I sent the same test form twice on Kali Linux, first over HTTP and then over HTTPS using TLS 1.3. Dumpcap captured **25 packets across two TCP connections**.
 
-[Analysis and Wireshark screenshots](live/README.md) · [Download capture](live/traffic.pcapng)
+In frame 4, I could read the entire username and password. In the HTTPS connection, I could still see the hostname `portal.test` and measure the request size on the wire, but I could no longer read the form.
 
-## Experiment
+[Open the capture](live/traffic.pcapng) · [Read the packet report](live/README.md) · [Reproduce the lab](#reproduce-the-lab)
 
-The client sent the same 34-byte form body twice to local Python servers on
-Kali Linux. Both servers checked the exact request bytes and returned HTTP 204.
-The credentials are fictional. No accounts or external services were involved.
-Dumpcap captured 25 packets on the loopback interface across two TCP connections.
+## What the capture reveals
 
-| Evidence in the submitted trace | What it shows |
-| --- | --- |
-| Frames 1–3 and 11–13 | Each connection starts with a TCP handshake. |
-| Frame 4 | The HTTP POST exposes the path, username and password. |
-| Frame 14 | The TLS Client Hello exposes the server name `portal.test`. |
-| Frame 16 | The server selects TLS 1.3. |
-| Frames 20 and 22 | The application exchange appears as encrypted records. |
+| Observation | HTTP · stream 0 | HTTPS · stream 1 |
+| --- | --- | --- |
+| Client → server ports | 38149 → 35533 | 49753 → 51875 |
+| Hostname | `Host` header in frame 4 | Server Name Indication in frame 14 |
+| Request | `POST /login` in frame 4 | Encrypted application data in frame 20 |
+| Form fields | Both values readable | Neither value readable |
+| Response | `204 No Content` in frame 6 | Encrypted application data in frame 22 |
 
-The last two frames were identified from the order of the lab's writes.
-A passive observer could infer timing and sizes, but could not establish the
-login path or response status from those encrypted records alone.
+Both endpoints used the IPv4 loopback address `127.0.0.1`. The client and servers ran on the same machine, and the capture filter selected only their two port pairs. All credentials were fictional.
 
-## Reading the two streams
+## Inspect the packets in Wireshark
 
-Both IPv4 endpoints are `127.0.0.1`. TCP ports distinguish the connections.
-The servers used dynamically assigned ports, so Wireshark may need **Analyze →
-Decode As**. The protocol evidence comes from the messages themselves.
+Download [traffic.pcapng](live/traffic.pcapng) and open it in Wireshark. The operating system assigned temporary ports. Under **Analyze → Decode As**, map TCP port `35533` to HTTP and `51875` to TLS if Wireshark shows only TCP.
 
-| Wireshark filter | What to look for |
-| --- | --- |
-| `tcp.stream eq 0` | Client port 38149 to HTTP port 35533. Frame 6 returns 204 No Content. |
-| `tcp.stream eq 1` | Client port 49753 to TLS port 51875. Expand Supported Versions in frame 16. |
-| `tcp.flags.fin == 1` | Both peers close each TCP connection. |
+### 1. Recover the HTTP form
 
-In frame 4, expand **HTML Form URL Encoded**. The 146-byte HTTP request
-includes the following 34-byte body.
+Apply the display filter `tcp contains "demo-only-42"`. Only **frame 4** matches. Right-click the packet and choose **Follow → TCP Stream**. The request contains the following lines.
 
-```text
+```http
+POST /login HTTP/1.1
+Host: portal.test
+Content-Type: application/x-www-form-urlencoded
+Content-Length: 34
+
 user=student&password=demo-only-42
 ```
 
-![Frame 4 showing the HTTP request and form bytes](live/http.png)
+The password never appeared in the URL. It was still readable in the 34-byte request body. Anyone able to observe this HTTP connection could recover it without access to either endpoint.
 
-Frame 20 carries 168 bytes of TCP payload. The matching plaintext is known
-from the client code and the server's byte comparison. The trace alone cannot
-prove what those encrypted bytes contain. The 204 response confirms receipt
-in this lab. No identity or password was authenticated.
+![Wireshark showing the HTTP POST in frame 4 and the readable form in the packet bytes](live/http.png)
 
-![TLS handshake and application records](live/tls.png)
+### 2. Inspect the TLS handshake
 
-## Why HTTPS matters
+Clear the previous filter and apply `tcp.stream eq 1 && tls`.
 
-A POST body is readable to anyone who can observe plain HTTP traffic. HTTPS
-protects the request and response against disclosure and modification in
-transit. Certificate verification also lets the client authenticate the server.
-The lab client trusts a temporary certificate for `portal.test` and checks
-that name. In deployment, serve both the form and its destination over HTTPS.
+- **Frame 14 · Client Hello** — Expand the server name extension to find `portal.test`. This handshake exposes the destination hostname.
+- **Frame 16 · Server Hello** — Expand **Supported Versions** to see the server select TLS 1.3.
+- **Frames 20 and 22 · Application Data** — The client sends 168 bytes of TCP payload and the server returns 49. Without session keys, Wireshark cannot display the HTTP path, form fields or response status.
 
-## Check the evidence
+![Wireshark showing the TLS Client Hello, Server Hello and encrypted records](live/tls.png)
 
-Run `python3 check_live.py` with TShark installed. No capture privileges are
-needed. For manual inspection, follow the [Decode As steps](live/README.md)
-and apply `tcp contains "demo-only-42"`. Only frame 4 matches. Select it and
-choose **Follow → TCP Stream** to read the full exchange.
+### 3. Interpret the results
 
-The verifier checks the capture digest, both TCP handshakes, the POST and
-response, TLS negotiation, password visibility and agreement with the report.
-The digest detects accidental changes to the submitted file.
+How do we know the encrypted request carried the same form? The [client](live.py) sends the same [request bytes](lab.py) in both connections. Each server compares the received bytes with the expected request before replying. The client checks the response too. The lab confirms the contents of the exchange, while the capture shows what a passive observer can see.
 
-## Project files
+The servers return 204 after a successful byte comparison. They never authenticate a user. The timing and direction of the application writes identify frames 20 and 22, since TLS 1.3 also uses encrypted records during the handshake.
 
-| Path | Purpose |
-| --- | --- |
-| [live/](live/) | Submitted capture, server ports, report and screenshots |
-| [check_live.py](check_live.py) | Recheck the submitted evidence without opening network sockets |
-| [live.py](live.py) | Run local servers, capture the two connections and generate a report |
-| [run.sh](run.sh) and [screenshots.sh](screenshots.sh) | Run the experiment and capture Wireshark windows on a virtual display |
-| [lab.py](lab.py) | Shared HTTP messages, temporary TLS certificate and offline example |
-| [verify.py](verify.py) and [lab.pcap](lab.pcap) | Separate offline checks and sample |
+Serve both the login page and the submission endpoint over HTTPS. TLS protects data in transit from disclosure and modification. The client also verifies the server certificate and hostname. Packet sizes, timing and some handshake information remain visible.
 
-## Capture on Kali Linux
+## Verify the submitted capture
 
-Install any missing tools on Kali. The Python scripts use the standard library.
+With Git, Python 3 and TShark installed, run the following commands. Verification requires no capture privileges.
+
+```sh
+git clone https://github.com/nyranrzz/network-traffic-analysis.git
+cd network-traffic-analysis
+python3 check_live.py
+```
+
+[check_live.py](check_live.py) checks the capture's SHA-256 digest and the PNG file signatures, then uses TShark to reconstruct the report. It checks both TCP handshakes, the HTTP transaction, TLS negotiation and password visibility across the client payloads.
+
+Expected output
+
+```text
+PASS: TCP handshakes, HTTP form, TLS negotiation and report match the capture.
+```
+
+## Reproduce the lab
+
+From the repository root on Kali Linux, install any missing dependencies and run the experiment as a regular user.
 
 ```sh
 sudo apt install python3 openssl tshark wireshark xvfb xauth xdotool imagemagick
+bash run.sh
 ```
 
+[run.sh](run.sh) starts [live.py](live.py), which creates a temporary certificate for `portal.test` and records five seconds of loopback traffic with Dumpcap. Only Dumpcap may request elevated privileges. The temporary key and certificate are discarded when the lab exits.
 
-Run `bash run.sh` as a regular user from this directory. This requires Python 3,
-OpenSSL, dumpcap, TShark, Wireshark, xvfb-run, xauth, xdotool and ImageMagick.
-If capture permissions are missing, the script uses sudo for dumpcap only.
+New results go to `rerun/`. Open `rerun/README.md` for the new ports and frame numbers. If screenshot capture fails, run `bash screenshots.sh` to retry that step. The original [submission files](live/) remain unchanged.
 
-The client reserves two local source ports before capture. The filter restricts
-the five-second capture to the two loopback port pairs. Both servers compare
-the full HTTP request with the expected bytes. Temporary certificates and keys
-are discarded. New runs write to `rerun/` and leave the submitted files in `live/` intact. Review the screenshots before publishing. If the display tools fail,
-retry just that step with `bash screenshots.sh`.
+<details>
+<summary>Optional offline exercise</summary>
 
-A new run uses fresh ports and may change frame numbers. The generated
-`rerun/README.md` records the values for that run.
+The [offline guide](OFFLINE.md) explains how to inspect [lab.pcap](lab.pcap) with [verify.py](verify.py). This sample uses synthetic network headers and has its own frame numbers. All findings above come from the live loopback capture.
 
-An earlier [offline demonstration](OFFLINE.md) is included separately for
-environments without capture permissions. Its synthetic headers and frame
-numbers do not form part of the live analysis.
+</details>
